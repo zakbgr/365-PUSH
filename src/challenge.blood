@@ -114,3 +114,16 @@ test "year completion and streaks after joining late" {
     let s = stats([0, 0, 3, 4, 5, 0], 3, 6)
     assert s.current == 3 && s.longest == 3 && s.missed == 0
 }
+
+// Total of one day's sets. `days` and `reps` are parallel lists.
+pub fn day_total(days: Vec<i64>, reps: Vec<i64>, day: i64) -> i64 {
+    let total = 0
+    for i in 0..days.len() { if days[i] == day { total += reps[i] } }
+    total
+}
+
+test "daily totals add every set of that day only" {
+    assert day_total([33, 33, 32], [10, 15, 7], 33) == 25
+    assert day_total([33, 33, 32], [10, 15, 7], 32) == 7
+    assert day_total([], [], 1) == 0
+}

@@ -27,3 +27,29 @@ test "calendar opens on this month, navigates and shows a day" {
     t.tap("root/tabs/cal/page/body/nav/next")
     assert t.app.state.month == 1 && t.app.state.picked == 0
 }
+test "history groups sets by day, totals them and refreshes" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 33, tab: 3, hmonth: 1, req: .History }, draw, on)
+    t.reply("http", 200, "[{\"day\":33,\"reps\":10,\"time\":\"18:00\"},{\"day\":33,\"reps\":15,\"time\":\"08:00\"},{\"day\":32,\"reps\":7,\"time\":\"09:00\"}]")
+    assert t.text("root/tabs/log/page/body/h33") == "2 February  |  25 push-ups"
+    assert t.text("root/tabs/log/page/body/h32") == "1 February  |  7 push-ups"
+    t.tap("root/tabs/log/page/body/reload")
+    assert t.app.state.req == .Refresh && t.app.state.loaded == -1
+}
+test "empty month, month change and bounds" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 1, tab: 3, req: .History }, draw, on)
+    t.reply("http", 200, "[]")
+    assert t.text("root/tabs/log/page/body/empty/title") == "No sets in January"
+    t.tap("root/tabs/log/page/body/nav/prev")
+    assert t.app.state.hmonth == 0 && t.app.state.req == .Idle
+    t.tap("root/tabs/log/page/body/nav/next")
+    assert t.app.state.hmonth == 1 && t.app.state.req == .History
+}
+test "bad or failed history is an error, not an empty month" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 1, tab: 3, req: .History }, draw, on)
+    t.reply("http", 200, "oops")
+    assert t.app.state.error == "Could not read your history" && t.app.state.loaded == -1
+    t.app.state.req = .History
+    t.tap("root/tabs/log/page/body/nav/next")
+    t.reply("http", 500, "")
+    assert t.app.state.error == "Request failed (500)" && t.app.state.loaded == -1
+}

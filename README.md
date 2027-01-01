@@ -1,10 +1,10 @@
 # 365 PUSH (in progress)
 
-Done: sign up, log in, saved session (secure-store), dashboard, push-up recording, basic profile, 2027 calendar with day details and yearly statistics.
-Not done: set history, email and registration date on the profile, progress animation, device testing.
+Done: sign up, log in, saved session (secure-store), dashboard, push-up recording, basic profile, 2027 calendar with day details and yearly statistics, monthly push-up history.
+Not done: email and registration date on the profile, progress animation, device testing.
 
 ## Setup
-1. Create a Supabase project and run the two files in `supabase/migrations/` in order.
+1. Create a Supabase project and run the three files in `supabase/migrations/` in order.
 2. Copy `.env.example` to `.env` and fill in the project URL and anon key.
 3. Start with `npm start` (it writes `src/config.blood` from `.env`).
 
@@ -19,4 +19,4 @@ Needs Node 22.13+, Blood 0.0.23, clang and lld.
 
 Database tests (plain PostgreSQL with a stand-in for Supabase auth), on an empty database:
 
-    psql -v ON_ERROR_STOP=1 -f supabase/tests/stub.sql -f supabase/migrations/20270101000000_init.sql -f supabase/migrations/20270102000000_dashboard.sql -f supabase/tests/rules.sql
+    psql -v ON_ERROR_STOP=1 -f supabase/tests/stub.sql -f supabase/migrations/20270101000000_init.sql -f supabase/migrations/20270102000000_dashboard.sql -f supabase/migrations/20270103000000_history.sql -f supabase/tests/rules.sql
