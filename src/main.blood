@@ -20,6 +20,8 @@ pub struct State {
     reps: str = ""
     error: str = ""
     tab: u64 = 0
+    month: i64 = -1
+    picked: i64 = 0
     today: i64 = 0
     joined: i64 = 1
     done: Vec<i64> = []
@@ -28,7 +30,7 @@ pub struct State {
 @derive(Eq)
 pub enum Msg {
     Stored(str), Zone(str), Email(str), Password(str), Username(str), Reps(str)
-    Show, SignIn, SignUp, SaveProfile, Record, Reload, Logout, Tab(u64)
+    Month(i64), Pick(i64), Show, SignIn, SignUp, SaveProfile, Record, Reload, Logout, Tab(u64)
     Reply(u32, str)
 }
 
@@ -79,6 +81,13 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: native.Cmds<Msg>) {
         .Username(t) => s.username = t
         .Reps(t) => s.reps = t
         .Show => s.show = !s.show
+        .Month(m) => {
+            if m >= 0 && m <= 11 {
+                s.month = m
+                s.picked = 0
+            }
+        }
+        .Pick(d) => s.picked = d
         .Tab(t) => s.tab = t
         .SignIn => check_login(mut s, .SignIn)
         .SignUp => check_login(mut s, .SignUp)
@@ -177,6 +186,9 @@ const TEXT: native.Color = native.rgb(0xD8E5E9)
 const MUTED: native.Color = native.rgb(0x81949C)
 const BORDER: native.Color = native.rgb(0x20323B)
 
+const CYAN: native.Color = native.rgb(0x00D9FF)
+const RED: native.Color = native.rgb(0x7A3B40)
+
 const PAGE: native.Style = native.Style { flex: 1.0, justify: .Center, padding: 24.0, gap: 14.0, background: BG }
 const CARD: native.Style = native.Style { padding: 20.0, radius: 20.0, gap: 8.0, background: SURFACE }
 const H1: native.Style = native.Style { font_size: 30.0, weight: .Bold, color: TEXT }
@@ -262,6 +274,7 @@ fn main_tabs(s: State, mut v: native.View<Msg>) {
                 v.button("reload", "Refresh", .Reload, QUIET)
             }
         }
+        v.tab("cal", native.Tab { title: "Calendar" }, s.tab == 2, .Tab(2)) { v => calendar(s, mut v) }
         v.tab("me", native.Tab { title: "Profile" }, s.tab == 1, .Tab(1)) { v =>
             v.col("page", PAGE) { v =>
                 v.text("name", s.username.clone(), H1)
@@ -271,5 +284,101 @@ fn main_tabs(s: State, mut v: native.View<Msg>) {
                 v.button("out", "Log out", .Logout, QUIET)
             }
         }
+    }
+}
+
+fn month_name(m: i64) -> str {
+    let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    names[m.to_u64()].clone()
+}
+
+fn reps_on(s: State, day: i64) -> i64 {
+    if day >= 1 && day <= s.done.len().to_i64() { s.done[(day - 1).to_u64()] } else { 0 }
+}
+
+fn calendar(s: State, mut v: native.View<Msg>) {
+    let stats = challenge.stats(s.done.clone(), s.joined, s.today)
+    let total = { let t = 0; for i in 0..s.done.len() { t += s.done[i] }; t }
+    let month = if s.month >= 0 { s.month } else { challenge.month_of(if s.today < 1 { 1 } else if s.today > 365 { 365 } else { s.today }) }
+    let open_days = 365 - stats.completed - stats.missed - (s.joined - 1)
+    let pct = challenge.percent_of_year(stats.completed)
+    v.scroll("page", native.Style { flex: 1.0, background: BG }) { v =>
+        v.col("body", native.Style { padding: 16.0, gap: 12.0 }) { v =>
+            v.row("nav", native.Style { gap: 12.0, justify: .Center, align: .Center }) { v =>
+                v.button("prev", "<", .Month(month - 1), QUIET)
+                v.text("month", "${month_name(month)} 2027", H1)
+                v.button("next", ">", .Month(month + 1), QUIET)
+            }
+            v.row("week", native.Style { gap: 4.0 }) { v =>
+                let heads = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+                for i in 0..7 { v.col("h${i}", native.Style { flex: 1.0, align: .Center }) { v => v.text("t", heads[i].clone(), NOTE) } }
+            }
+            let start = challenge.month_start(month)
+            let first = challenge.column(start)
+            let length = challenge.month_length(month)
+            v.col("grid", native.Style { gap: 4.0 }) { v =>
+                for w in 0..6 {
+                    v.row("w${w}", native.Style { gap: 4.0 }) { v =>
+                        for c in 0..7 {
+                            let n = w.to_i64() * 7 + c.to_i64() - first
+                            if n >= 0 && n < length { cell(s, mut v, start + n, n + 1) }
+                            else { v.col("e${c}", native.Style { flex: 1.0 }) { _ => } }
+                        }
+                    }
+                }
+            }
+            v.text("legend", "Green: done  |  Red: missed  |  Cyan: today  |  Dim: before you joined or future", NOTE)
+            if s.picked > 0 { detail(s, mut v, s.picked) }
+            v.col("year", CARD) { v =>
+                v.text("title", "2027: ${pct}% complete", BODY)
+                v.row("bar", native.Style { height: 8.0, radius: 4.0, background: BORDER }) { v =>
+                    v.col("fill", native.Style { flex: pct.to_f32(), background: GREEN }) { _ => }
+                    v.col("rest", native.Style { flex: (100 - pct).to_f32() }) { _ => }
+                }
+                v.text("missions", "Completed ${stats.completed}  |  Missed ${stats.missed}  |  Remaining ${open_days}", NOTE)
+                v.text("streak", "Streak ${stats.current}  |  Best ${stats.longest}  |  Push-ups ${total}", NOTE)
+            }
+            status_line(s, mut v)
+            v.button("reload", "Refresh", .Reload, QUIET)
+        }
+    }
+}
+
+fn cell(s: State, mut v: native.View<Msg>, day: i64, date: i64) {
+    let kind = challenge.kind(day, s.today, s.joined, reps_on(s, day))
+    let fill = match kind {
+        .Completed => GREEN
+        .Missed => RED
+        .Future => BG
+        _ => SURFACE
+    }
+    let ink = match kind {
+        .Completed => BG
+        .Future => BORDER
+        .BeforeJoin => MUTED
+        .Today => CYAN
+        .Missed => TEXT
+    }
+    let edge = if day == s.today { CYAN } else if day == s.picked { TEXT } else { BORDER }
+    let style = native.Style { flex: 1.0, height: 44.0, radius: 10.0, justify: .Center, align: .Center, background: fill, color: ink, border_color: edge, border_width: if day == s.today { 2.0 } else { 1.0 } }
+    if kind == .Future { v.col("f${day}", style) { v => v.text("t", "${date}", native.Style { color: ink }) } }
+    else { v.button("d${day}", "${date}", .Pick(day), style) }
+}
+
+fn detail(s: State, mut v: native.View<Msg>, day: i64) {
+    let month = challenge.month_of(day)
+    let reps = reps_on(s, day)
+    let mission = match challenge.kind(day, s.today, s.joined, reps) {
+        .Completed => "Completed"
+        .Missed => "Missed"
+        .Today => "In progress"
+        .BeforeJoin => "Before you joined"
+        .Future => "Upcoming"
+    }
+    v.col("detail", CARD) { v =>
+        v.text("date", "${day - challenge.month_start(month) + 1} ${month_name(month)} 2027", BODY)
+        v.text("number", "Day ${day}  |  Target ${challenge.target(day)}", NOTE)
+        v.text("done", "Done ${reps}  |  Remaining ${challenge.remaining(day, reps)}", NOTE)
+        v.text("mission", mission, BODY)
     }
 }

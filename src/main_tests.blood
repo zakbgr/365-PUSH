@@ -18,3 +18,12 @@ test "a rejected refresh token signs out" {
     t.reply("http", 400, "{}")
     assert t.app.state.refresh == "" && t.app.state.token == ""
 }
+test "calendar opens on this month, navigates and shows a day" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", tab: 2, today: 33, joined: 2, done: [0, 2] }, draw, on)
+    t.tap("root/tabs/cal/page/body/nav/prev")
+    assert t.app.state.month == 0
+    t.tap("root/tabs/cal/page/body/grid/w0/d2")
+    assert t.text("root/tabs/cal/page/body/detail/mission") == "Completed"
+    t.tap("root/tabs/cal/page/body/nav/next")
+    assert t.app.state.month == 1 && t.app.state.picked == 0
+}

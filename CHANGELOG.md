@@ -6,3 +6,4 @@
 - Sign up, log in and saved session
 - Dashboard, recording and profile screens
 - get_dashboard() database function
+- Calendar tab: month view, day detail, yearly statistics
