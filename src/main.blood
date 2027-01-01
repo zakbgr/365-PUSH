@@ -2,7 +2,7 @@ namespace app
 
 // One request at a time: `req` says which, `n` makes each one new.
 @derive(Eq, std.Json)
-pub enum Req { Idle, SignUp, SignIn, Refresh, Dash, Profile, Record }
+pub enum Req { Idle, SignUp, SignIn, Refresh, Dash, Profile, Record, History }
 
 @derive(Eq, std.Json)
 pub struct State {
@@ -20,6 +20,9 @@ pub struct State {
     reps: str = ""
     error: str = ""
     tab: u64 = 0
+    history: Vec<Log> = []
+    hmonth: i64 = 0
+    loaded: i64 = -1
     month: i64 = -1
     picked: i64 = 0
     today: i64 = 0
@@ -29,6 +32,7 @@ pub struct State {
 
 @derive(Eq)
 pub enum Msg {
+    HistoryMonth(i64)
     Stored(str), Zone(str), Email(str), Password(str), Username(str), Reps(str)
     Month(i64), Pick(i64), Show, SignIn, SignUp, SaveProfile, Record, Reload, Logout, Tab(u64)
     Reply(u32, str)
@@ -50,6 +54,16 @@ struct NewProfile { p_username: str, p_timezone: str }
 struct Reps { p_count: i64 }
 
 const STORE_KEY: str = "push365.refresh"
+
+@derive(Eq, std.Json)
+pub struct Log { day: i64 = 0, reps: i64 = 0, time: str = "" }
+@derive(std.Json)
+struct Month { p_month: i64 }
+
+// Fetch the shown month when the History tab does not have it yet.
+fn want_history(mut s: State) {
+    if s.tab == 3 && s.loaded != s.hmonth && (s.req == .Idle || s.req == .History) { send(mut s, .History) }
+}
 
 fn send(mut s: State, req: Req) {
     s.req = req.clone()
@@ -88,7 +102,21 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: native.Cmds<Msg>) {
             }
         }
         .Pick(d) => s.picked = d
-        .Tab(t) => s.tab = t
+        .Tab(t) => {
+            let opened = t == 3 && s.tab != 3
+            s.tab = t
+            if opened {
+                s.hmonth = challenge.month_of(if s.today < 1 { 1 } else if s.today > 365 { 365 } else { s.today })
+                s.loaded = -1
+                want_history(mut s)
+            }
+        }
+        .HistoryMonth(m) => {
+            if m >= 0 && m <= 11 {
+                s.hmonth = m
+                want_history(mut s)
+            }
+        }
         .SignIn => check_login(mut s, .SignIn)
         .SignUp => check_login(mut s, .SignUp)
         .SaveProfile => {
@@ -101,7 +129,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: native.Cmds<Msg>) {
             if count < 1 || count > 1000 { s.error = "Enter a whole number from 1 to 1000" }
             else if s.req == .Idle { send(mut s, .Record) }
         }
-        .Reload => send(mut s, .Refresh)
+        .Reload => {
+            s.loaded = -1
+            send(mut s, .Refresh)
+        }
         .Logout => sign_out(mut s, mut cmds)
         .Reply(status, body) => reply(mut s, status, body, mut cmds)
     }
@@ -144,14 +175,25 @@ fn reply(mut s: State, status: u32, body: str, mut cmds: native.Cmds<Msg>) {
                 s.today = d.today
                 s.joined = d.joined
                 s.done = d.done.clone()
+                want_history(mut s)
             }
         }
         .Record => {
             s.reps = ""
+            s.loaded = -1
             cmds.haptic(.Success)
             send(mut s, .Dash)
         }
         .Profile => send(mut s, .Dash)
+        .History => {
+            let failed = false
+            let list: Vec<Log> = std.json.decode<Vec<Log>>(body) catch { _ => { failed = true; [] } }
+            if failed { s.error = "Could not read your history" }
+            else {
+                s.history = list
+                s.loaded = s.hmonth
+            }
+        }
         .Idle => {}
     }
 }
@@ -163,6 +205,7 @@ fn request(s: State) -> native.Request {
         .Refresh => "/auth/v1/token?grant_type=refresh_token"
         .Profile => "/rest/v1/rpc/create_profile"
         .Record => "/rest/v1/rpc/record_pushups"
+        .History => "/rest/v1/rpc/get_history"
         _ => "/rest/v1/rpc/get_dashboard"
     }
     let body = match s.req {
@@ -170,6 +213,7 @@ fn request(s: State) -> native.Request {
         .Refresh => std.json.encode(Renew { refresh_token: s.refresh.clone() })
         .Profile => std.json.encode(NewProfile { p_username: s.username.clone(), p_timezone: s.zone.clone() })
         .Record => std.json.encode(Reps { p_count: (std.num.parse_u64(s.reps) catch { _ => 0 }).to_i64() })
+        .History => std.json.encode(Month { p_month: s.hmonth + 1 })
         _ => "{}"
     }
     let bearer = match s.req {
@@ -275,6 +319,7 @@ fn main_tabs(s: State, mut v: native.View<Msg>) {
             }
         }
         v.tab("cal", native.Tab { title: "Calendar" }, s.tab == 2, .Tab(2)) { v => calendar(s, mut v) }
+        v.tab("log", native.Tab { title: "History" }, s.tab == 3, .Tab(3)) { v => history(s, mut v) }
         v.tab("me", native.Tab { title: "Profile" }, s.tab == 1, .Tab(1)) { v =>
             v.col("page", PAGE) { v =>
                 v.text("name", s.username.clone(), H1)
@@ -380,5 +425,44 @@ fn detail(s: State, mut v: native.View<Msg>, day: i64) {
         v.text("number", "Day ${day}  |  Target ${challenge.target(day)}", NOTE)
         v.text("done", "Done ${reps}  |  Remaining ${challenge.remaining(day, reps)}", NOTE)
         v.text("mission", mission, BODY)
+    }
+}
+
+fn history(s: State, mut v: native.View<Msg>) {
+    let days: Vec<i64> = []
+    let reps: Vec<i64> = []
+    for i in 0..s.history.len() {
+        days.push(s.history[i].day)
+        reps.push(s.history[i].reps)
+    }
+    v.scroll("page", native.Style { flex: 1.0, background: BG }) { v =>
+        v.col("body", native.Style { padding: 16.0, gap: 10.0 }) { v =>
+            v.row("nav", native.Style { gap: 12.0, justify: .Center, align: .Center }) { v =>
+                v.button("prev", "<", .HistoryMonth(s.hmonth - 1), QUIET)
+                v.text("month", "${month_name(s.hmonth)} 2027", H1)
+                v.button("next", ">", .HistoryMonth(s.hmonth + 1), QUIET)
+            }
+            status_line(s, mut v)
+            if s.loaded == s.hmonth {
+                if s.history.len() == 0 {
+                    v.col("empty", CARD) { v =>
+                        v.text("title", "No sets in ${month_name(s.hmonth)}", BODY)
+                        v.text("hint", "Log a set from the Today tab and it will appear here.", NOTE)
+                    }
+                }
+                for i in 0..s.history.len() {
+                    let day = s.history[i].day
+                    if i == 0 || s.history[(i - 1)].day != day {
+                        let date = day - challenge.month_start(s.hmonth) + 1
+                        v.text("h${day}", "${date} ${month_name(s.hmonth)}  |  ${challenge.day_total(days.clone(), reps.clone(), day)} push-ups", BODY)
+                    }
+                    v.row("set${i}", native.Style { gap: 12.0, padding: 14.0, radius: 12.0, background: SURFACE }) { v =>
+                        v.text("reps", "${s.history[i].reps} reps", native.Style { flex: 1.0, color: GREEN })
+                        v.text("time", s.history[i].time.clone(), NOTE)
+                    }
+                }
+            }
+            v.button("reload", "Refresh", .Reload, QUIET)
+        }
     }
 }
