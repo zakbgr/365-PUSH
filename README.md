@@ -4,7 +4,7 @@ Done: sign up, log in, saved session (secure-store), dashboard, push-up recordin
 Not done: email and registration date on the profile, progress animation, device testing.
 
 ## Setup
-1. Create a Supabase project and run the four files in `supabase/migrations/` in order.
+1. Create a Supabase project and run the five files in `supabase/migrations/` in order.
 2. Copy `.env.example` to `.env` and fill in the project URL and anon key.
 3. Start with `npm start` (it writes `src/config.blood` from `.env`).
 
