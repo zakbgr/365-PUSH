@@ -4,7 +4,7 @@ Done: sign up, log in, saved session (secure-store), dashboard, push-up recordin
 Not done: email and registration date on the profile, progress animation, device testing.
 
 ## Setup
-1. Create a Supabase project and run the three files in `supabase/migrations/` in order.
+1. Create a Supabase project and run the four files in `supabase/migrations/` in order.
 2. Copy `.env.example` to `.env` and fill in the project URL and anon key.
 3. Start with `npm start` (it writes `src/config.blood` from `.env`).
 
@@ -17,6 +17,9 @@ Needs Node 22.13+, Blood 0.0.23, clang and lld.
     blood test src/challenge.blood
     npm start
 
-Database tests (plain PostgreSQL with a stand-in for Supabase auth), on an empty database:
+Database tests (throwaway PostgreSQL with a stand-in for Supabase auth), as a non-root user with the PostgreSQL binaries on PATH:
 
-    psql -v ON_ERROR_STOP=1 -f supabase/tests/stub.sql -f supabase/migrations/20270101000000_init.sql -f supabase/migrations/20270102000000_dashboard.sql -f supabase/migrations/20270103000000_history.sql -f supabase/tests/rules.sql
+    ./supabase/tests/run.sh
+
+## Daily cap
+A day counts at most its target. Every submitted set is still stored and shown in History, so History totals can be higher than counted push-ups.

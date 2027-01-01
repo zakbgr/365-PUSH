@@ -9,3 +9,4 @@
 - Calendar tab: month view, day detail, yearly statistics
 - History tab and get_history() database function
 - Fix: History ignores old replies, cancels requests for left months, and refreshes its own month
+- Daily progress is capped at the target (new migration); History keeps every submitted set

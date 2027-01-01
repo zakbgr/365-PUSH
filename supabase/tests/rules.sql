@@ -10,7 +10,8 @@ begin
   assert m.status = 'COMPLETED';
   perform pg_sleep(0.01);
   m := public.record_pushups(1);
-  assert m.completed_at = t and m.completed_count = 1001, 'completed twice';
+  assert m.completed_at = t and m.completed_count = m.target_count, 'completed twice';
+  assert (select sum(pushup_count) from public.pushup_logs) = 1001, 'raw sets changed';
   assert (select count(*) from public.daily_missions) = 1;
   begin update public.daily_missions set target_count = 0; raise 'direct write'; exception when insufficient_privilege then null; end;
 end $$;
