@@ -27,3 +27,4 @@ npm-debug.*
 .env
 node_modules/
 .expo/
+src/config.blood

@@ -1,16 +1,22 @@
 # 365 PUSH (in progress)
 
-Done: challenge rules (`src/challenge.blood`), Supabase schema, RLS and recording function.
-Not done: screens, authentication, Supabase requests, calendar, statistics, device builds.
-`src/main.blood` is still the Blood Native starter screen.
+Done: sign up, log in, saved session (secure-store), dashboard, push-up recording, basic profile.
+Not done: calendar, set history, email and registration date on the profile, progress animation, device testing.
+
+## Setup
+1. Create a Supabase project and run the two files in `supabase/migrations/` in order.
+2. Copy `.env.example` to `.env` and fill in the project URL and anon key.
+3. Start with `npm start` (it writes `src/config.blood` from `.env`).
+
+Blood Native 0.2.2 is tested with Blood 0.0.23 and downloads it when you have another version.
 
 ## Run
 Needs Node 22.13+, Blood 0.0.23, clang and lld.
 
     npm install
     blood test src/challenge.blood
-    npx expo start
+    npm start
 
 Database tests (plain PostgreSQL with a stand-in for Supabase auth), on an empty database:
 
-    psql -v ON_ERROR_STOP=1 -f supabase/tests/stub.sql -f supabase/migrations/20270101000000_init.sql -f supabase/tests/rules.sql
+    psql -v ON_ERROR_STOP=1 -f supabase/tests/stub.sql -f supabase/migrations/20270101000000_init.sql -f supabase/migrations/20270102000000_dashboard.sql -f supabase/tests/rules.sql

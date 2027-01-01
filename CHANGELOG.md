@@ -3,3 +3,6 @@
 ## Unreleased
 - Challenge rules and tests
 - Database migration and tests
+- Sign up, log in and saved session
+- Dashboard, recording and profile screens
+- get_dashboard() database function

@@ -17,3 +17,8 @@ end $$;
 set test.uid = '00000000-0000-0000-0000-000000000002';
 do $$ begin assert (select count(*) from public.pushup_logs) = 0, 'RLS leak'; end $$;
 select 'ALL DATABASE CHECKS PASSED';
+set test.uid = '00000000-0000-0000-0000-000000000001';
+do $$ begin assert json_array_length(public.get_dashboard()->'done') = 365, 'dashboard'; end $$;
+set test.uid = '00000000-0000-0000-0000-000000000002';
+do $$ begin assert public.get_dashboard() is null, 'dashboard leak'; end $$;
+select 'DASHBOARD CHECKS PASSED';

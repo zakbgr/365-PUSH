@@ -1,16 +1,20 @@
 namespace app
 
-test "a tap counts" {
-    let t = native.Test.open<State, Msg>(State {}, draw, on)
-    assert t.text("page/line/count") == "0"
-    t.tap("page/tap")
-    t.tap("page/tap")
-    assert t.text("page/line/count") == "2"
-    assert t.called("haptics", "play") == "[\"light\"]"
+test "bad input sends nothing" {
+    let t = native.Test.open<State, Msg>(State { boot: false, email: "x", password: "123" }, draw, on)
+    t.tap("root/auth/signin")
+    assert t.app.state.req == .Idle && t.app.state.error == "Enter a valid email"
 }
-
-test "dark mode changes the page" {
-    let light = native.Test.open<State, Msg>(State {}, draw, on)
-    let dark = native.Test.open_in<State, Msg>(State {}, native.Env { dark: true }, draw, on)
-    assert light.prop("page", "backgroundColor") != dark.prop("page", "backgroundColor")
+test "login loads the dashboard" {
+    let t = native.Test.open<State, Msg>(State { boot: false, email: "a@b.co", password: "12345678" }, draw, on)
+    t.tap("root/auth/signin")
+    t.reply("http", 200, "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"user\":{}}")
+    assert t.app.state.req == .Dash && t.app.state.password == ""
+    t.reply("http", 200, "{\"username\":\"jak\",\"today\":2,\"joined\":1,\"done\":[1,0]}")
+    assert t.app.state.today == 2 && t.app.state.done.len() == 2
+}
+test "a rejected refresh token signs out" {
+    let t = native.Test.open<State, Msg>(State { boot: false, req: .Refresh, refresh: "old" }, draw, on)
+    t.reply("http", 400, "{}")
+    assert t.app.state.refresh == "" && t.app.state.token == ""
 }

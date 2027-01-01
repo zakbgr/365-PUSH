@@ -1,44 +1,275 @@
 namespace app
 
+// One request at a time: `req` says which, `n` makes each one new.
+@derive(Eq, std.Json)
+pub enum Req { Idle, SignUp, SignIn, Refresh, Dash, Profile, Record }
+
 @derive(Eq, std.Json)
 pub struct State {
-    taps: u64 = 0
+    req: Req = .Idle
+    n: u64 = 0
+    boot: bool = true
+    token: str = ""
+    refresh: str = ""
+    zone: str = ""
+    email: str = ""
+    password: str = ""
+    show: bool = false
+    username: str = ""
+    needs_profile: bool = false
+    reps: str = ""
+    error: str = ""
+    tab: u64 = 0
+    today: i64 = 0
+    joined: i64 = 1
+    done: Vec<i64> = []
 }
 
 @derive(Eq)
-pub enum Msg { Tap }
+pub enum Msg {
+    Stored(str), Zone(str), Email(str), Password(str), Username(str), Reps(str)
+    Show, SignIn, SignUp, SaveProfile, Record, Reload, Logout, Tab(u64)
+    Reply(u32, str)
+}
+
+@derive(std.Json)
+struct Session { access_token: str = "", refresh_token: str = "" }
+@derive(std.Json)
+struct Dash { username: str = "", today: i64 = 0, joined: i64 = 1, done: Vec<i64> = [] }
+@derive(std.Json)
+struct Calendar { timeZone: str = "" }
+@derive(std.Json)
+struct Login { email: str, password: str }
+@derive(std.Json)
+struct Renew { refresh_token: str }
+@derive(std.Json)
+struct NewProfile { p_username: str, p_timezone: str }
+@derive(std.Json)
+struct Reps { p_count: i64 }
+
+const STORE_KEY: str = "push365.refresh"
+
+fn send(mut s: State, req: Req) {
+    s.req = req.clone()
+    s.n += 1
+    s.error = ""
+}
+
+fn sign_out(mut s: State, mut cmds: native.Cmds<Msg>) {
+    cmds.call("ExpoSecureStore", "deleteValueWithKeyAsync", "[\"${STORE_KEY}\",{}]")
+    let zone = s.zone.clone()
+    s = State { boot: false, zone }
+}
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: native.Cmds<Msg>) {
     match move msg {
-        .Tap => {
-            s.taps += 1
-            cmds.haptic(.Light)
+        .Stored(v) => {
+            s.boot = false
+            if v != "" && v != "null" {
+                s.refresh = v
+                send(mut s, .Refresh)
+            }
         }
+        .Zone(body) => {
+            let list: Vec<Calendar> = std.json.decode<Vec<Calendar>>(body) catch { _ => [] }
+            if list.len() > 0 { s.zone = list[0].timeZone.clone() }
+        }
+        .Email(t) => s.email = t
+        .Password(t) => s.password = t
+        .Username(t) => s.username = t
+        .Reps(t) => s.reps = t
+        .Show => s.show = !s.show
+        .Tab(t) => s.tab = t
+        .SignIn => check_login(mut s, .SignIn)
+        .SignUp => check_login(mut s, .SignUp)
+        .SaveProfile => {
+            if s.username.len() < 3 || s.username.len() > 24 { s.error = "Username: 3 to 24 characters" }
+            else if s.zone == "" { s.error = "Could not read your timezone" }
+            else { send(mut s, .Profile) }
+        }
+        .Record => {
+            let count = std.num.parse_u64(s.reps) catch { _ => 0 }
+            if count < 1 || count > 1000 { s.error = "Enter a whole number from 1 to 1000" }
+            else if s.req == .Idle { send(mut s, .Record) }
+        }
+        .Reload => send(mut s, .Refresh)
+        .Logout => sign_out(mut s, mut cmds)
+        .Reply(status, body) => reply(mut s, status, body, mut cmds)
     }
 }
 
-const BLOOD: native.Color = native.rgb(0xC4122F)
+fn check_login(mut s: State, req: Req) {
+    if !s.email.contains("@") { s.error = "Enter a valid email" }
+    else if s.password.len() < 8 { s.error = "Password: at least 8 characters" }
+    else if s.req == .Idle { send(mut s, req) }
+}
 
-const PAGE: native.Style = native.Style { flex: 1.0, justify: .End, padding_x: 24.0, gap: 10.0 }
-const LINE: native.Style = native.Style { flex: 1.0, justify: .Center }
-const COUNT: native.Style = native.Style { font_size: 168.0, weight: .Bold, letter_spacing: -6.0, tabular: true }
-const TITLE: native.Style = native.Style { font_size: 30.0, line_height: 36.0, weight: .Bold, letter_spacing: -0.6 }
-const HINT: native.Style = native.Style { font_size: 17.0, line_height: 24.0, margin_bottom: 14.0 }
-const BUTTON: native.Style = native.Style { padding_y: 17.0, radius: 16.0, background: BLOOD, color: native.WHITE, font_size: 18.0, weight: .Semibold, press_scale: 0.97 }
+fn reply(mut s: State, status: u32, body: str, mut cmds: native.Cmds<Msg>) {
+    let was = s.req
+    s.req = .Idle
+    if status < 200 || status >= 300 {
+        if status == 401 && was != .Refresh { send(mut s, .Refresh) }
+        else if was == .Refresh && (status == 400 || status == 401) { sign_out(mut s, mut cmds) }
+        else if status == 0 { s.error = "No connection. Check before sending again." }
+        else { s.error = "Request failed (${status})" }
+        return
+    }
+    match was {
+        .SignIn | .SignUp | .Refresh => {
+            let session = std.json.decode<Session>(body) catch { _ => Session {} }
+            if session.access_token == "" {
+                s.error = "Confirm your email, then sign in"
+                return
+            }
+            s.token = session.access_token.clone()
+            s.refresh = session.refresh_token.clone()
+            s.password = ""
+            cmds.call("ExpoSecureStore", "setValueWithKeyAsync", "[${std.json.encode(s.refresh)},\"${STORE_KEY}\",{}]")
+            send(mut s, .Dash)
+        }
+        .Dash => {
+            s.needs_profile = body == "null"
+            if !s.needs_profile {
+                let d = std.json.decode<Dash>(body) catch { _ => Dash {} }
+                s.username = d.username.clone()
+                s.today = d.today
+                s.joined = d.joined
+                s.done = d.done.clone()
+            }
+        }
+        .Record => {
+            s.reps = ""
+            cmds.haptic(.Success)
+            send(mut s, .Dash)
+        }
+        .Profile => send(mut s, .Dash)
+        .Idle => {}
+    }
+}
+
+fn request(s: State) -> native.Request {
+    let path = match s.req {
+        .SignUp => "/auth/v1/signup"
+        .SignIn => "/auth/v1/token?grant_type=password"
+        .Refresh => "/auth/v1/token?grant_type=refresh_token"
+        .Profile => "/rest/v1/rpc/create_profile"
+        .Record => "/rest/v1/rpc/record_pushups"
+        _ => "/rest/v1/rpc/get_dashboard"
+    }
+    let body = match s.req {
+        .SignUp | .SignIn => std.json.encode(Login { email: s.email.clone(), password: s.password.clone() })
+        .Refresh => std.json.encode(Renew { refresh_token: s.refresh.clone() })
+        .Profile => std.json.encode(NewProfile { p_username: s.username.clone(), p_timezone: s.zone.clone() })
+        .Record => std.json.encode(Reps { p_count: (std.num.parse_u64(s.reps) catch { _ => 0 }).to_i64() })
+        _ => "{}"
+    }
+    let bearer = match s.req {
+        .SignUp | .SignIn | .Refresh => KEY
+        _ => s.token.clone()
+    }
+    native.Request { url: "${URL}${path}", method: "POST", headers: [("apikey", KEY), ("Authorization", "Bearer ${bearer}"), ("Content-Type", "application/json")], body }
+}
+
+const BG: native.Color = native.rgb(0x090E12)
+const SURFACE: native.Color = native.rgb(0x111B22)
+const GREEN: native.Color = native.rgb(0x00E676)
+const TEXT: native.Color = native.rgb(0xD8E5E9)
+const MUTED: native.Color = native.rgb(0x81949C)
+const BORDER: native.Color = native.rgb(0x20323B)
+
+const PAGE: native.Style = native.Style { flex: 1.0, justify: .Center, padding: 24.0, gap: 14.0, background: BG }
+const CARD: native.Style = native.Style { padding: 20.0, radius: 20.0, gap: 8.0, background: SURFACE }
+const H1: native.Style = native.Style { font_size: 30.0, weight: .Bold, color: TEXT }
+const BIG: native.Style = native.Style { font_size: 96.0, weight: .Bold, color: GREEN, tabular: true }
+const BODY: native.Style = native.Style { font_size: 17.0, color: TEXT }
+const NOTE: native.Style = native.Style { font_size: 14.0, color: MUTED }
+const INPUT: native.Style = native.Style { height: 52.0, padding_x: 16.0, radius: 14.0, background: SURFACE, color: TEXT }
+const MAIN: native.Style = native.Style { padding_y: 16.0, radius: 14.0, background: GREEN, color: BG, font_size: 17.0, weight: .Bold, press_scale: 0.97 }
+const QUIET: native.Style = native.Style { padding_y: 14.0, radius: 14.0, background: BORDER, color: TEXT, press_scale: 0.97 }
 
 pub fn draw(s: State, mut v: native.View<Msg>) {
-    let ink = if v.env.dark { native.rgb(0xF7F1F1) } else { native.rgb(0x16090C) }
-    let paper = if v.env.dark { native.rgb(0x100B0C) } else { native.rgb(0xF3F4F6) }
-    let bottom = v.env.bottom + 24.0
-    let taps = s.taps.to_f32()
-    let beat = 1.0 + (taps - v.spring("beat", taps, native.BOUNCY)) * 0.18
+    v.col("root", native.Style { flex: 1.0, background: BG }) { v =>
+        if s.boot { v.call("stored", "ExpoSecureStore", "getValueWithKeyAsync", "[\"${STORE_KEY}\",{}]") { move r => .Stored(if r.ok { r.body.clone() } else { "" }) } }
+        v.call("zone", "ExpoLocalization", "getCalendars", "[]") { move r => .Zone(r.body.clone()) }
+        if s.req != .Idle { v.fetch("req${s.n}", request(s)) { move r => .Reply(r.status, r.body.clone()) } }
+        if s.token == "" { auth(s, mut v) }
+        else if s.needs_profile { onboarding(s, mut v) }
+        else if s.today == 0 { loading(s, mut v) }
+        else { main_tabs(s, mut v) }
+    }
+}
 
-    v.col("page", native.Style { background: paper, padding_bottom: bottom, ..PAGE }) { v =>
-        v.row("line", LINE) { v =>
-            v.text("count", "${s.taps}", native.Style { color: ink, scale: beat, ..COUNT })
+fn status_line(s: State, mut v: native.View<Msg>) {
+    if s.req != .Idle { v.spinner("wait", GREEN) }
+    if s.error != "" { v.text("error", s.error.clone(), native.Style { color: native.rgb(0xFF6B6B) }) }
+}
+
+fn auth(s: State, mut v: native.View<Msg>) {
+    v.col("auth", PAGE) { v =>
+        v.text("title", "365 PUSH", H1)
+        v.text("sub", "One more rep every day of 2027.", NOTE)
+        if URL == "" { v.text("config", "Add your Supabase settings to .env", NOTE) }
+        v.field("email", s.email, native.Field { placeholder: "Email" }, INPUT) { move t => .Email(move t) }
+        v.field("password", s.password, native.Field { placeholder: "Password", secure: !s.show }, INPUT) { move t => .Password(move t) }
+        v.button("show", if s.show { "Hide password" } else { "Show password" }, .Show, QUIET)
+        status_line(s, mut v)
+        v.button("signin", "Log in", .SignIn, MAIN)
+        v.button("signup", "Create account", .SignUp, QUIET)
+    }
+}
+
+fn onboarding(s: State, mut v: native.View<Msg>) {
+    v.col("profile", PAGE) { v =>
+        v.text("title", "Choose a username", H1)
+        v.field("username", s.username, native.Field { placeholder: "Username" }, INPUT) { move t => .Username(move t) }
+        v.text("zone", "Your days follow ${s.zone}. This cannot be changed later.", NOTE)
+        status_line(s, mut v)
+        v.button("save", "Start the challenge", .SaveProfile, MAIN)
+    }
+}
+
+fn loading(s: State, mut v: native.View<Msg>) {
+    v.col("loading", PAGE) { v =>
+        status_line(s, mut v)
+        if s.req == .Idle { v.button("retry", "Try again", .Reload, MAIN) }
+        v.button("out", "Log out", .Logout, QUIET)
+    }
+}
+
+fn main_tabs(s: State, mut v: native.View<Msg>) {
+    let stats = challenge.stats(s.done.clone(), s.joined, s.today)
+    let reps = if s.today >= 1 && s.today <= s.done.len().to_i64() { s.done[(s.today - 1).to_u64()] } else { 0 }
+    let goal = challenge.target(s.today)
+    let percent = if goal == 0 { 0 } else if reps >= goal { 100 } else { reps * 100 / goal }
+    let total = { let t = 0; for i in 0..s.done.len() { t += s.done[i] }; t }
+    v.tabs("tabs", native.Tabs { tint: GREEN }) { v =>
+        v.tab("today", native.Tab { title: "Today" }, s.tab == 0, .Tab(0)) { v =>
+            v.col("page", PAGE) { v =>
+                v.text("day", "DAY ${s.today} OF 365", NOTE)
+                v.text("target", "${goal}", BIG)
+                v.col("card", CARD) { v =>
+                    v.text("progress", "${reps} done, ${challenge.remaining(s.today, reps)} to go (${percent}%)", BODY)
+                    v.row("bar", native.Style { height: 10.0, radius: 5.0, background: BORDER }) { v =>
+                        v.col("fill", native.Style { flex: percent.to_f32(), background: GREEN }) { _ => }
+                        v.col("rest", native.Style { flex: (100 - percent).to_f32() }) { _ => }
+                    }
+                    v.text("mission", if goal > 0 && reps >= goal { "COMPLETED" } else { "IN PROGRESS" }, NOTE)
+                    v.text("streak", "Streak ${stats.current}  |  Best ${stats.longest}  |  Total ${total}", NOTE)
+                }
+                v.field("reps", s.reps, native.Field { placeholder: "Push-ups in this set", keyboard: .Number }, INPUT) { move t => .Reps(move t) }
+                status_line(s, mut v)
+                v.button("log", "LOG PUSH-UPS", .Record, MAIN)
+                v.button("reload", "Refresh", .Reload, QUIET)
+            }
         }
-        v.text("title", "Your app, in Blood", native.Style { color: ink, ..TITLE })
-        v.text("hint", "Change src/main.blood and save. The screen follows and the count stays.", native.Style { color: ink.fade(0.65), ..HINT })
-        v.button("tap", "Tap", .Tap, BUTTON)
+        v.tab("me", native.Tab { title: "Profile" }, s.tab == 1, .Tab(1)) { v =>
+            v.col("page", PAGE) { v =>
+                v.text("name", s.username.clone(), H1)
+                v.text("done", "Completed days: ${stats.completed}", BODY)
+                v.text("missed", "Missed days: ${stats.missed}", BODY)
+                v.text("total", "Total push-ups: ${total} of 66795", BODY)
+                v.button("out", "Log out", .Logout, QUIET)
+            }
+        }
     }
 }
