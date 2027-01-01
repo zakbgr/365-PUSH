@@ -28,15 +28,15 @@ test "calendar opens on this month, navigates and shows a day" {
     assert t.app.state.month == 1 && t.app.state.picked == 0
 }
 test "history groups sets by day, totals them and refreshes" {
-    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 33, tab: 3, hmonth: 1, req: .History }, draw, on)
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 33, tab: 3, hmonth: 1, asked: 1, req: .History }, draw, on)
     t.reply("http", 200, "[{\"day\":33,\"reps\":10,\"time\":\"18:00\"},{\"day\":33,\"reps\":15,\"time\":\"08:00\"},{\"day\":32,\"reps\":7,\"time\":\"09:00\"}]")
     assert t.text("root/tabs/log/page/body/h33") == "2 February  |  25 push-ups"
     assert t.text("root/tabs/log/page/body/h32") == "1 February  |  7 push-ups"
     t.tap("root/tabs/log/page/body/reload")
-    assert t.app.state.req == .Refresh && t.app.state.loaded == -1
+    assert t.app.state.req == .History && t.app.state.asked == 1 && t.app.state.loaded == -1
 }
 test "empty month, month change and bounds" {
-    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 1, tab: 3, req: .History }, draw, on)
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 1, tab: 3, asked: 0, req: .History }, draw, on)
     t.reply("http", 200, "[]")
     assert t.text("root/tabs/log/page/body/empty/title") == "No sets in January"
     t.tap("root/tabs/log/page/body/nav/prev")
@@ -45,11 +45,45 @@ test "empty month, month change and bounds" {
     assert t.app.state.hmonth == 1 && t.app.state.req == .History
 }
 test "bad or failed history is an error, not an empty month" {
-    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 1, tab: 3, req: .History }, draw, on)
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 1, tab: 3, asked: 0, req: .History }, draw, on)
     t.reply("http", 200, "oops")
     assert t.app.state.error == "Could not read your history" && t.app.state.loaded == -1
-    t.app.state.req = .History
     t.tap("root/tabs/log/page/body/nav/next")
     t.reply("http", 500, "")
     assert t.app.state.error == "Request failed (500)" && t.app.state.loaded == -1
+}
+test "going back to a loaded month drops the other month's request" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 1, tab: 3, asked: 0, req: .History }, draw, on)
+    t.reply("http", 200, "[{\"day\":1,\"reps\":1,\"time\":\"08:00\"}]")
+    t.tap("root/tabs/log/page/body/nav/next")
+    t.tap("root/tabs/log/page/body/nav/prev")
+    assert t.app.state.req == .Idle && t.app.state.hmonth == 0 && t.app.state.loaded == 0
+    assert t.text("root/tabs/log/page/body/h1") == "1 January  |  1 push-ups"
+}
+test "a stale reply is ignored" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 1, tab: 3, asked: 0, req: .History }, draw, on)
+    // a newer request replaced the one on screen before its reply arrived
+    t.app.state.n += 1
+    t.app.state.hmonth = 1
+    t.app.state.asked = 1
+    t.reply("http", 200, "[{\"day\":1,\"reps\":1,\"time\":\"08:00\"}]")
+    assert t.app.state.req == .History && t.app.state.loaded == -1
+    assert t.app.state.history.len() == 0
+}
+test "rapid month changes end on the last month" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 1, tab: 3, asked: 0, req: .History }, draw, on)
+    t.tap("root/tabs/log/page/body/nav/next")
+    t.tap("root/tabs/log/page/body/nav/next")
+    t.reply("http", 200, "[{\"day\":60,\"reps\":9,\"time\":\"08:00\"}]")
+    assert t.app.state.hmonth == 2 && t.app.state.loaded == 2 && t.app.state.req == .Idle
+    assert t.text("root/tabs/log/page/body/h60") == "1 March  |  9 push-ups"
+}
+test "history refresh asks again for the shown month" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 1, tab: 3, asked: 0, req: .History }, draw, on)
+    t.reply("http", 200, "[]")
+    t.tap("root/tabs/log/page/body/reload")
+    assert t.app.state.req == .History && t.app.state.asked == 0
+    assert t.called("http", "fetch").contains("get_history")
+    t.reply("http", 200, "[{\"day\":1,\"reps\":1,\"time\":\"08:00\"}]")
+    assert t.app.state.history.len() == 1 && t.app.state.loaded == 0
 }

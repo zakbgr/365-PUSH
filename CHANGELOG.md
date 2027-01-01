@@ -8,3 +8,4 @@
 - get_dashboard() database function
 - Calendar tab: month view, day detail, yearly statistics
 - History tab and get_history() database function
+- Fix: History ignores old replies, cancels requests for left months, and refreshes its own month
