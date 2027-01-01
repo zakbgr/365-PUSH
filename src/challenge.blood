@@ -43,6 +43,41 @@ pub fn stats(done: Vec<i64>, joined: i64, today: i64) -> Stats {
     s
 }
 
+// Calendar for 2027 (not a leap year). Months are 0..11.
+@derive(Eq)
+pub enum Kind { BeforeJoin, Completed, Missed, Today, Future }
+
+pub fn month_length(m: i64) -> i64 {
+    if m == 1 { 28 } else if m == 3 || m == 5 || m == 8 || m == 10 { 30 } else { 31 }
+}
+
+pub fn month_start(m: i64) -> i64 {
+    let day = 1
+    for i in 0..12 { if i.to_i64() < m { day += month_length(i.to_i64()) } }
+    day
+}
+
+pub fn month_of(day: i64) -> i64 {
+    let m = 0
+    for i in 1..12 { if day >= month_start(i.to_i64()) { m = i.to_i64() } }
+    m
+}
+
+// Monday is column 0. January 1, 2027 is a Friday.
+pub fn column(day: i64) -> i64 { (day + 3) % 7 }
+
+pub fn kind(day: i64, today: i64, joined: i64, done: i64) -> Kind {
+    if day > today { return .Future }
+    if day < joined { return .BeforeJoin }
+    match status(day, today, done) {
+        .Completed => .Completed
+        .Missed => .Missed
+        _ => .Today
+    }
+}
+
+pub fn percent_of_year(completed: i64) -> i64 { completed * 100 / 365 }
+
 test "targets on the first and last day" {
     assert target(1) == 1 && target(365) == 365
     assert target(0) == 0 && target(366) == 0
@@ -61,4 +96,21 @@ test "a miss resets the streak, an open day does not" {
     let s = stats([1, 2, 0, 4, 5, 0], 1, 6)
     assert s.current == 2 && s.longest == 2
     assert s.completed == 4 && s.missed == 1
+}
+
+test "month boundaries" {
+    assert month_start(0) == 1 && month_start(1) == 32 && month_start(2) == 60
+    assert month_start(11) + month_length(11) - 1 == 365
+    assert month_of(31) == 0 && month_of(32) == 1 && month_of(59) == 1 && month_of(60) == 2
+    assert month_of(365) == 11 && column(1) == 4 && column(4) == 0 && column(365) == 4
+}
+test "calendar cells" {
+    assert kind(3, 10, 5, 0) == .BeforeJoin && kind(5, 10, 5, 0) == .Missed
+    assert kind(6, 10, 5, 6) == .Completed && kind(10, 10, 5, 9) == .Today
+    assert kind(10, 10, 5, 10) == .Completed && kind(11, 10, 5, 99) == .Future
+}
+test "year completion and streaks after joining late" {
+    assert percent_of_year(0) == 0 && percent_of_year(73) == 20 && percent_of_year(365) == 100
+    let s = stats([0, 0, 3, 4, 5, 0], 3, 6)
+    assert s.current == 3 && s.longest == 3 && s.missed == 0
 }

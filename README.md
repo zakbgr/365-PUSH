@@ -1,7 +1,7 @@
 # 365 PUSH (in progress)
 
-Done: sign up, log in, saved session (secure-store), dashboard, push-up recording, basic profile.
-Not done: calendar, set history, email and registration date on the profile, progress animation, device testing.
+Done: sign up, log in, saved session (secure-store), dashboard, push-up recording, basic profile, 2027 calendar with day details and yearly statistics.
+Not done: set history, email and registration date on the profile, progress animation, device testing.
 
 ## Setup
 1. Create a Supabase project and run the two files in `supabase/migrations/` in order.
