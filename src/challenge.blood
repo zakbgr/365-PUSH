@@ -1,0 +1,64 @@
+namespace challenge
+
+// A day is its number in 2027: 1 = January 1, 365 = December 31.
+@derive(Eq)
+pub enum Status { Upcoming, InProgress, Completed, Missed }
+
+pub struct Stats { current: i64 = 0, longest: i64 = 0, completed: i64 = 0, missed: i64 = 0 }
+
+pub fn target(day: i64) -> i64 { if day < 1 || day > 365 { 0 } else { day } }
+
+pub fn remaining(day: i64, done: i64) -> i64 {
+    let left = target(day) - done
+    if left > 0 { left } else { 0 }
+}
+
+pub fn status(day: i64, today: i64, done: i64) -> Status {
+    if day > today { return .Upcoming }
+    if target(day) > 0 && done >= target(day) { return .Completed }
+    if day == today { .InProgress } else { .Missed }
+}
+
+// done[0] is January 1. Days before `joined` are not counted.
+pub fn stats(done: Vec<i64>, joined: i64, today: i64) -> Stats {
+    let s = Stats {}
+    let last = if today > 365 { 365 } else { today }
+    let day = joined
+    while day <= last {
+        let reps = if day <= done.len().to_i64() { done[(day - 1).to_u64()] } else { 0 }
+        match status(day, today, reps) {
+            .Completed => {
+                s.completed += 1
+                s.current += 1
+                if s.current > s.longest { s.longest = s.current }
+            }
+            .Missed => {
+                s.missed += 1
+                s.current = 0
+            }
+            _ => {}
+        }
+        day += 1
+    }
+    s
+}
+
+test "targets on the first and last day" {
+    assert target(1) == 1 && target(365) == 365
+    assert target(0) == 0 && target(366) == 0
+    let total = 0
+    for d in 1..366 { total += target(d.to_i64()) }
+    assert total == 66795
+}
+test "progress" {
+    assert remaining(5, 3) == 2 && remaining(5, 9) == 0
+}
+test "each day has one state" {
+    assert status(5, 5, 4) == .InProgress && status(5, 5, 5) == .Completed
+    assert status(4, 5, 3) == .Missed && status(6, 5, 0) == .Upcoming
+}
+test "a miss resets the streak, an open day does not" {
+    let s = stats([1, 2, 0, 4, 5, 0], 1, 6)
+    assert s.current == 2 && s.longest == 2
+    assert s.completed == 4 && s.missed == 1
+}
