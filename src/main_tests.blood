@@ -87,3 +87,7 @@ test "history refresh asks again for the shown month" {
     t.reply("http", 200, "[{\"day\":1,\"reps\":1,\"time\":\"08:00\"}]")
     assert t.app.state.history.len() == 1 && t.app.state.loaded == 0
 }
+test "a completed day says extra sets go to History" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 2, done: [1, 2] }, draw, on)
+    assert t.text("root/tabs/today/page/card/mission") == "COMPLETED. Extra sets are saved in History."
+}
