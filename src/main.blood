@@ -7,10 +7,16 @@ pub enum Req { Idle, SignUp, SignIn, Refresh, Dash, Profile, Record, History }
 @derive(Eq, std.Json)
 pub struct State {
     req: Req = .Idle
+    pending_req: Req = .Idle
+    pending_reps: i64 = 0
+    saved_pending_reps: i64 = 0
+    retried: bool = false
     n: u64 = 0
     boot: bool = true
     token: str = ""
     refresh: str = ""
+    user_id: str = ""
+    reps_owner: str = ""
     zone: str = ""
     email: str = ""
     password: str = ""
@@ -40,7 +46,9 @@ pub enum Msg {
 }
 
 @derive(std.Json)
-struct Session { access_token: str = "", refresh_token: str = "" }
+struct SessionUser { id: str = "" }
+@derive(std.Json)
+struct Session { access_token: str = "", refresh_token: str = "", user: SessionUser = SessionUser {} }
 @derive(std.Json)
 struct Dash { username: str = "", today: i64 = 0, joined: i64 = 1, done: Vec<i64> = [] }
 @derive(std.Json)
@@ -61,9 +69,26 @@ pub struct Log { day: i64 = 0, reps: i64 = 0, time: str = "" }
 @derive(std.Json)
 struct Month { p_month: i64 }
 
+fn needs_auth(req: Req) -> bool {
+    match req {
+        .Dash | .Profile | .Record | .History => true
+        _ => false
+    }
+}
+
+fn is_busy(s: State) -> bool {
+    s.req != .Idle && (!needs_auth(s.req) || s.token != "")
+}
+
+fn clear_pending(mut s: State) {
+    s.pending_req = .Idle
+    s.pending_reps = 0
+    s.retried = false
+}
+
 // Keep the History request in step with the month on screen.
 fn want_history(mut s: State) {
-    if s.tab != 3 || (s.req != .Idle && s.req != .History) { return }
+    if s.tab != 3 || s.token == "" || (s.req != .Idle && s.req != .History) { return }
     if s.loaded == s.hmonth {
         if s.req == .History {
             s.req = .Idle
@@ -71,6 +96,7 @@ fn want_history(mut s: State) {
         }
     } else if s.req == .Idle || s.asked != s.hmonth {
         s.asked = s.hmonth
+        clear_pending(mut s)
         send(mut s, .History)
     }
 }
@@ -84,7 +110,41 @@ fn send(mut s: State, req: Req) {
 fn sign_out(mut s: State, mut cmds: native.Cmds<Msg>) {
     cmds.call("ExpoSecureStore", "deleteValueWithKeyAsync", "[\"${STORE_KEY}\",{}]")
     let zone = s.zone.clone()
-    s = State { boot: false, zone }
+    let n = s.n + 1
+    s = State { boot: false, n, zone }
+}
+
+fn session_expired(mut s: State, mut cmds: native.Cmds<Msg>) {
+    let has_pending = s.pending_reps > 0
+    let prev_saved = s.saved_pending_reps
+    let pending_text = if has_pending { "${s.pending_reps}" } else { "" }
+    let has_newer = has_pending && s.reps != "" && s.reps != pending_text
+    let keep_reps = if has_pending {
+        if has_newer { s.reps.clone() } else { pending_text.clone() }
+    } else {
+        s.reps.clone()
+    }
+    let keep_pending = if has_newer {
+        s.pending_reps
+    } else if has_pending {
+        if prev_saved == s.pending_reps { 0 } else { prev_saved }
+    } else {
+        prev_saved
+    }
+    let owner = if s.user_id != "" { s.user_id.clone() } else { s.reps_owner.clone() }
+    sign_out(mut s, mut cmds)
+    s.reps = keep_reps.clone()
+    s.saved_pending_reps = keep_pending
+    s.reps_owner = owner
+    s.error = if keep_pending > 0 && keep_reps != "" {
+        "Session expired. Please log in again. Your unsent ${keep_pending} push-ups and newer draft (${keep_reps}) were not saved and are kept."
+    } else if keep_pending > 0 {
+        "Session expired. Please log in again. Your ${keep_pending} push-ups were not saved and are kept."
+    } else if has_pending {
+        "Session expired. Please log in again. Your ${keep_reps} push-ups were not saved and are kept."
+    } else {
+        "Session expired. Please log in again."
+    }
 }
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: native.Cmds<Msg>) {
@@ -133,12 +193,22 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: native.Cmds<Msg>) {
         .SaveProfile => {
             if s.username.len() < 3 || s.username.len() > 24 { s.error = "Username: 3 to 24 characters" }
             else if s.zone == "" { s.error = "Could not read your timezone" }
-            else { send(mut s, .Profile) }
+            else if s.token == "" { s.error = "Session expired. Please log in again." }
+            else if s.req == .Idle {
+                clear_pending(mut s)
+                send(mut s, .Profile)
+            }
         }
         .Record => {
             let count = std.num.parse_u64(s.reps) catch { _ => 0 }
             if count < 1 || count > 1000 { s.error = "Enter a whole number from 1 to 1000" }
-            else if s.req == .Idle || s.req == .History { send(mut s, .Record) }
+            else if s.token == "" { s.error = "Session expired. Please log in again. Your ${count} push-ups were not saved and are kept." }
+            else if s.req == .Idle || s.req == .History {
+                s.pending_reps = count.to_i64()
+                s.pending_req = .Idle
+                s.retried = false
+                send(mut s, .Record)
+            }
         }
         .RefreshHistory => {
             // Always a new request. If another one is running, History follows it.
@@ -147,8 +217,15 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: native.Cmds<Msg>) {
             want_history(mut s)
         }
         .Reload => {
-            s.loaded = -1
-            send(mut s, .Refresh)
+            if s.req == .Idle || s.req == .History {
+                s.loaded = -1
+                if s.refresh != "" {
+                    clear_pending(mut s)
+                    send(mut s, .Refresh)
+                } else {
+                    session_expired(mut s, mut cmds)
+                }
+            }
         }
         .Logout => sign_out(mut s, mut cmds)
         .Reply(n, status, body) => {
@@ -161,19 +238,50 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: native.Cmds<Msg>) {
 fn check_login(mut s: State, req: Req) {
     if !s.email.contains("@") { s.error = "Enter a valid email" }
     else if s.password.len() < 8 { s.error = "Password: at least 8 characters" }
-    else if s.req == .Idle { send(mut s, req) }
+    else if !is_busy(s) {
+        clear_pending(mut s)
+        send(mut s, req)
+    }
 }
 
 fn reply(mut s: State, status: u32, body: str, mut cmds: native.Cmds<Msg>) {
     let was = s.req
     s.req = .Idle
     if status < 200 || status >= 300 {
-        if status == 401 && was != .Refresh { send(mut s, .Refresh) }
-        else if was == .Refresh && (status == 400 || status == 401) { sign_out(mut s, mut cmds) }
-        else if status == 0 { s.error = "No connection. Check before sending again." }
-        else { s.error = "Request failed (${status})" }
+        if status == 401 && needs_auth(was) {
+            if was == .Record && s.pending_reps == 0 {
+                s.pending_reps = (std.num.parse_u64(s.reps) catch { _ => 0 }).to_i64()
+            }
+            if s.refresh != "" && !s.retried {
+                s.pending_req = was
+                s.retried = true
+                send(mut s, .Refresh)
+                return
+            }
+            session_expired(mut s, mut cmds)
+            return
+        }
+        if was == .Refresh && (status == 400 || status == 401 || status == 403) {
+            session_expired(mut s, mut cmds)
+            return
+        }
+        let was_recovering_record = was == .Refresh && s.pending_req == .Record
+        clear_pending(mut s)
+        if was == .SignIn && (status == 400 || status == 401) {
+            s.error = "Invalid email or password"
+        } else if status == 0 {
+            s.error = if was_recovering_record {
+                "No connection. Your set was not saved. Try again."
+            } else {
+                "No connection. Check before sending again."
+            }
+        } else if was_recovering_record {
+            s.error = "Could not refresh session (${status}). Your set was not saved. Try again."
+        } else {
+            s.error = "Request failed (${status})"
+        }
         // Another request failed while History was waiting for its turn.
-        if was != .History && s.req == .Idle && s.tab == 3 {
+        if was != .History && was != .Refresh && s.token != "" && s.req == .Idle && s.tab == 3 {
             let keep = s.error.clone()
             want_history(mut s)
             s.error = keep
@@ -181,19 +289,51 @@ fn reply(mut s: State, status: u32, body: str, mut cmds: native.Cmds<Msg>) {
         return
     }
     match was {
-        .SignIn | .SignUp | .Refresh => {
+        .SignIn | .SignUp => {
             let session = std.json.decode<Session>(body) catch { _ => Session {} }
             if session.access_token == "" {
                 s.error = "Confirm your email, then sign in"
                 return
             }
+            let next_uid = session.user.id.clone()
+            if was == .SignUp || next_uid == "" || s.reps_owner == "" || next_uid != s.reps_owner {
+                s.reps = ""
+                s.saved_pending_reps = 0
+            }
+            s.reps_owner = ""
+            s.user_id = next_uid
             s.token = session.access_token.clone()
             s.refresh = session.refresh_token.clone()
             s.password = ""
+            clear_pending(mut s)
             cmds.call("ExpoSecureStore", "setValueWithKeyAsync", "[${std.json.encode(s.refresh)},\"${STORE_KEY}\",{}]")
             send(mut s, .Dash)
         }
+        .Refresh => {
+            let session = std.json.decode<Session>(body) catch { _ => Session {} }
+            if session.access_token == "" {
+                session_expired(mut s, mut cmds)
+                return
+            }
+            if session.user.id != "" { s.user_id = session.user.id.clone() }
+            s.token = session.access_token.clone()
+            if session.refresh_token != "" {
+                s.refresh = session.refresh_token.clone()
+                cmds.call("ExpoSecureStore", "setValueWithKeyAsync", "[${std.json.encode(s.refresh)},\"${STORE_KEY}\",{}]")
+            }
+            s.password = ""
+            let next = s.pending_req
+            s.pending_req = .Idle
+            if next != .Idle {
+                if next == .History { s.asked = s.hmonth }
+                send(mut s, next)
+            } else {
+                s.retried = false
+                send(mut s, .Dash)
+            }
+        }
         .Dash => {
+            clear_pending(mut s)
             s.needs_profile = body == "null"
             if !s.needs_profile {
                 let d = std.json.decode<Dash>(body) catch { _ => Dash {} }
@@ -205,13 +345,19 @@ fn reply(mut s: State, status: u32, body: str, mut cmds: native.Cmds<Msg>) {
             }
         }
         .Record => {
-            s.reps = ""
+            let submitted = "${s.pending_reps}"
+            if s.pending_reps == 0 || s.reps == submitted { s.reps = "" }
+            clear_pending(mut s)
             s.loaded = -1
             cmds.haptic(.Success)
             send(mut s, .Dash)
         }
-        .Profile => send(mut s, .Dash)
+        .Profile => {
+            clear_pending(mut s)
+            send(mut s, .Dash)
+        }
         .History => {
+            clear_pending(mut s)
             let failed = false
             let list: Vec<Log> = std.json.decode<Vec<Log>>(body) catch { _ => { failed = true; [] } }
             if failed { s.error = "Could not read your history" }
@@ -238,7 +384,7 @@ fn request(s: State) -> native.Request {
         .SignUp | .SignIn => std.json.encode(Login { email: s.email.clone(), password: s.password.clone() })
         .Refresh => std.json.encode(Renew { refresh_token: s.refresh.clone() })
         .Profile => std.json.encode(NewProfile { p_username: s.username.clone(), p_timezone: s.zone.clone() })
-        .Record => std.json.encode(Reps { p_count: (std.num.parse_u64(s.reps) catch { _ => 0 }).to_i64() })
+        .Record => std.json.encode(Reps { p_count: if s.pending_reps > 0 { s.pending_reps } else { (std.num.parse_u64(s.reps) catch { _ => 0 }).to_i64() } })
         .History => std.json.encode(Month { p_month: s.hmonth + 1 })
         _ => "{}"
     }
@@ -274,7 +420,12 @@ pub fn draw(s: State, mut v: native.View<Msg>) {
         if s.boot { v.call("stored", "ExpoSecureStore", "getValueWithKeyAsync", "[\"${STORE_KEY}\",{}]") { move r => .Stored(if r.ok { r.body.clone() } else { "" }) } }
         v.call("zone", "ExpoLocalization", "getCalendars", "[]") { move r => .Zone(r.body.clone()) }
         let n = s.n
-        if s.req != .Idle { v.fetch("req${s.n}", request(s)) { move r => .Reply(n, r.status, r.body.clone()) } }
+        if is_busy(s) { v.fetch("req${s.n}", request(s)) { move r => .Reply(n, r.status, r.body.clone()) } }
+        if s.token == "" || s.needs_profile || s.today == 0 {
+            // Workaround for blood-native 0.2.2: keep_tab_bars() panics if `root/tabs` disappears
+            // on the render immediately after a probe pass that visited main_tabs.
+            v.col("tabs", native.Style { width: 0.0, height: 0.0 }) { _ => }
+        }
         if s.token == "" { auth(s, mut v) }
         else if s.needs_profile { onboarding(s, mut v) }
         else if s.today == 0 { loading(s, mut v) }
@@ -283,7 +434,7 @@ pub fn draw(s: State, mut v: native.View<Msg>) {
 }
 
 fn status_line(s: State, mut v: native.View<Msg>) {
-    if s.req != .Idle { v.spinner("wait", GREEN) }
+    if is_busy(s) { v.spinner("wait", GREEN) }
     if s.error != "" { v.text("error", s.error.clone(), native.Style { color: native.rgb(0xFF6B6B) }) }
 }
 
@@ -338,6 +489,9 @@ fn main_tabs(s: State, mut v: native.View<Msg>) {
                     }
                     v.text("mission", if goal > 0 && reps >= goal { "COMPLETED. Extra sets are saved in History." } else { "IN PROGRESS" }, NOTE)
                     v.text("streak", "Streak ${stats.current}  |  Best ${stats.longest}  |  Counted ${total}", NOTE)
+                }
+                if s.saved_pending_reps > 0 {
+                    v.text("saved_pending", "Unsent set kept: ${s.saved_pending_reps} push-ups (not saved).", NOTE)
                 }
                 v.field("reps", s.reps, native.Field { placeholder: "Push-ups in this set", keyboard: .Number }, INPUT) { move t => .Reps(move t) }
                 status_line(s, mut v)

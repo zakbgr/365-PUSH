@@ -91,3 +91,341 @@ test "a completed day says extra sets go to History" {
     let t = native.Test.open<State, Msg>(State { boot: false, token: "a", today: 2, done: [1, 2] }, draw, on)
     assert t.text("root/tabs/today/page/card/mission") == "COMPLETED. Extra sets are saved in History."
 }
+test "submission with a valid session records push-ups and refreshes dashboard" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "valid-token", refresh: "r1", today: 2, done: [1, 0] }, draw, on)
+    t.type_text("root/tabs/today/page/reps", "5")
+    t.tap("root/tabs/today/page/log")
+    assert t.app.state.req == .Record && t.app.state.pending_reps == 5
+    let req = t.called("http", "fetch")
+    assert req.contains("record_pushups") && req.contains("p_count") && req.contains(":5") && req.contains("Bearer valid-token")
+    t.reply("http", 200, "{\"completed_count\":2,\"target_count\":2,\"status\":\"COMPLETED\"}")
+    assert t.app.state.req == .Dash && t.app.state.reps == "" && t.app.state.pending_reps == 0 && !t.app.state.retried
+    t.reply("http", 200, "{\"username\":\"jak\",\"today\":2,\"joined\":1,\"done\":[1,2]}")
+    assert t.text("root/tabs/today/page/card/progress") == "2 done, 0 to go (100%)"
+    assert t.text("root/tabs/today/page/card/mission") == "COMPLETED. Extra sets are saved in History."
+}
+test "expired access token refreshes once and keeps submitted reps" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "expired", refresh: "valid-refresh", today: 5, done: [1, 2, 3, 4, 0] }, draw, on)
+    t.type_text("root/tabs/today/page/reps", "4")
+    t.tap("root/tabs/today/page/log")
+    assert t.app.state.req == .Record && t.app.state.pending_reps == 4
+    t.reply("http", 401, "{\"message\":\"JWT expired\"}")
+    assert t.app.state.req == .Refresh && t.app.state.pending_req == .Record && t.app.state.pending_reps == 4 && t.app.state.retried
+    assert t.app.state.reps == "4"
+    let refresh_req = t.called("http", "fetch")
+    assert refresh_req.contains("refresh_token") && refresh_req.contains("valid-refresh")
+    // Duplicate tap while refreshing sends nothing and keeps the frozen submission.
+    let n_before = t.app.state.n
+    t.type_text("root/tabs/today/page/reps", "9")
+    t.tap("root/tabs/today/page/log")
+    t.tap("root/tabs/today/page/reload")
+    assert t.app.state.n == n_before && t.app.state.req == .Refresh && t.app.state.pending_reps == 4
+}
+test "submission retries once after successful session recovery with no duplicates" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "expired", refresh: "r1", user_id: "uid-a", today: 5, done: [1, 2, 3, 4, 0] }, draw, on)
+    t.type_text("root/tabs/today/page/reps", "4")
+    t.tap("root/tabs/today/page/log")
+    let record_n = t.app.state.n
+    t.reply("http", 401, "{\"message\":\"JWT expired\"}")
+    let refresh_n = t.app.state.n
+    assert refresh_n == record_n + 1
+    // Edit input while refresh is in flight; retry must still send the original 4.
+    t.type_text("root/tabs/today/page/reps", "9")
+    t.reply("http", 200, "{\"access_token\":\"fresh\",\"refresh_token\":\"r2\",\"user\":{\"id\":\"uid-a\"}}")
+    assert t.app.state.token == "fresh" && t.app.state.refresh == "r2"
+    assert t.app.state.req == .Record && t.app.state.pending_req == .Idle && t.app.state.retried
+    let retry_n = t.app.state.n
+    assert retry_n == refresh_n + 1
+    let retry_req = t.called("http", "fetch")
+    assert retry_req.contains("record_pushups") && retry_req.contains(":4") && retry_req.contains("Bearer fresh")
+    assert t.called("ExpoSecureStore", "setValueWithKeyAsync").contains("r2")
+    // Extra taps on LOG or Refresh during retry do nothing.
+    t.tap("root/tabs/today/page/log")
+    t.tap("root/tabs/today/page/reload")
+    assert t.app.state.n == retry_n
+    t.reply("http", 200, "{\"completed_count\":4,\"target_count\":5,\"status\":\"IN_PROGRESS\"}")
+    // Newer input typed during recovery/retry is preserved; pending state is cleared.
+    assert t.app.state.req == .Dash && t.app.state.reps == "9" && t.app.state.pending_reps == 0 && !t.app.state.retried
+    t.reply("http", 200, "{\"username\":\"jak\",\"today\":5,\"joined\":1,\"done\":[1,2,3,4,4]}")
+    assert t.text("root/tabs/today/page/card/progress") == "4 done, 1 to go (80%)"
+}
+test "rejected refresh token signs out, redirects to auth and preserves unsent reps for same user" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "expired", refresh: "revoked", user_id: "uid-a", today: 5, done: [1, 2, 3, 4, 0] }, draw, on)
+    t.type_text("root/tabs/today/page/reps", "5")
+    t.tap("root/tabs/today/page/log")
+    t.reply("http", 401, "{\"message\":\"JWT expired\"}")
+    assert t.app.state.req == .Refresh
+    t.reply("http", 400, "{\"error\":\"invalid_grant\"}")
+    assert t.app.state.token == "" && t.app.state.refresh == "" && t.app.state.req == .Idle
+    assert t.app.state.user_id == "" && t.app.state.reps_owner == "uid-a"
+    assert t.app.state.pending_req == .Idle && t.app.state.pending_reps == 0 && !t.app.state.retried
+    assert t.app.state.reps == "5"
+    assert t.has("root/auth/signin")
+    assert t.text("root/auth/error").contains("Session expired") && t.text("root/auth/error").contains("5 push-ups")
+    assert t.called("ExpoSecureStore", "deleteValueWithKeyAsync").contains("push365.refresh")
+    // Same user signing back in keeps the draft without auto-submitting.
+    t.type_text("root/auth/email", "a@b.co")
+    t.type_text("root/auth/password", "12345678")
+    t.tap("root/auth/signin")
+    t.reply("http", 200, "{\"access_token\":\"new-a\",\"refresh_token\":\"new-r\",\"user\":{\"id\":\"uid-a\"}}")
+    t.reply("http", 200, "{\"username\":\"jak\",\"today\":5,\"joined\":1,\"done\":[1,2,3,4,0]}")
+    assert t.app.state.req == .Idle && t.app.state.reps == "5" && t.app.state.reps_owner == "" && t.app.state.user_id == "uid-a"
+}
+test "refresh returning 401, 403 or empty access_token signs out and keeps reps" {
+    let t1 = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "bad", today: 3, done: [1, 2, 0], req: .Record, reps: "3" }, draw, on)
+    t1.reply("http", 401, "{}")
+    t1.reply("http", 401, "{}")
+    assert t1.app.state.token == "" && t1.app.state.reps == "3" && t1.has("root/auth/signin")
+
+    let t2 = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "bad", today: 3, done: [1, 2, 0], req: .Record, reps: "2" }, draw, on)
+    t2.reply("http", 401, "{}")
+    t2.reply("http", 403, "{}")
+    assert t2.app.state.token == "" && t2.app.state.reps == "2" && t2.has("root/auth/signin")
+
+    let t3 = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "bad", today: 3, done: [1, 2, 0], req: .Record, reps: "1" }, draw, on)
+    t3.reply("http", 401, "{}")
+    t3.reply("http", 200, "{}")
+    assert t3.app.state.token == "" && t3.app.state.reps == "1" && t3.has("root/auth/signin")
+    assert t3.text("root/auth/error").contains("Session expired")
+}
+test "complete auth failure never loops and never fires unauthorized submissions" {
+    // 1. 401 with no refresh token signs out immediately without sending Refresh.
+    let t1 = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "", today: 4, done: [1, 2, 3, 0] }, draw, on)
+    t1.type_text("root/tabs/today/page/reps", "4")
+    t1.tap("root/tabs/today/page/log")
+    t1.reply("http", 401, "{}")
+    assert t1.app.state.token == "" && t1.app.state.req == .Idle && t1.app.state.reps == "4"
+    assert t1.has("root/auth/signin") && t1.text("root/auth/error").contains("4 push-ups")
+
+    // 2. Refresh succeeds with a token that is still rejected with 401: stop after 1 retry.
+    let t2 = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "r1", today: 4, done: [1, 2, 3, 0] }, draw, on)
+    t2.type_text("root/tabs/today/page/reps", "4")
+    t2.tap("root/tabs/today/page/log")
+    t2.reply("http", 401, "{}")
+    assert t2.app.state.req == .Refresh && t2.app.state.retried
+    t2.reply("http", 200, "{\"access_token\":\"still-bad\",\"refresh_token\":\"r2\"}")
+    assert t2.app.state.req == .Record && t2.app.state.retried
+    t2.reply("http", 401, "{}")
+    assert t2.app.state.token == "" && t2.app.state.refresh == "" && t2.app.state.req == .Idle
+    assert !t2.app.state.retried && t2.app.state.reps == "4" && t2.has("root/auth/signin")
+
+    // 3. Draw refuses to send an authenticated RPC when token is empty.
+    let t3 = native.Test.open<State, Msg>(State { boot: false, token: "", req: .Record, reps: "4" }, draw, on)
+    assert t3.called("http", "fetch") == ""
+}
+test "wrong password on sign in shows error instead of refreshing" {
+    let t = native.Test.open<State, Msg>(State { boot: false, email: "a@b.co", password: "wrongpassword" }, draw, on)
+    t.tap("root/auth/signin")
+    t.reply("http", 401, "{\"error\":\"invalid_credentials\"}")
+    assert t.app.state.req == .Idle && t.app.state.email == "a@b.co"
+    assert t.text("root/auth/error") == "Invalid email or password"
+}
+test "transient refresh failure keeps session and unsent reps without history loop" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "r1", today: 5, done: [1, 2, 3, 4, 0], tab: 3, hmonth: 0, loaded: -1, req: .Record, pending_reps: 5, reps: "5" }, draw, on)
+    t.reply("http", 401, "{}")
+    assert t.app.state.req == .Refresh && t.app.state.pending_req == .Record
+    t.reply("http", 0, "")
+    assert t.app.state.token == "exp" && t.app.state.refresh == "r1" && t.app.state.req == .Idle
+    assert t.app.state.pending_req == .Idle && t.app.state.pending_reps == 0 && !t.app.state.retried
+    assert t.app.state.reps == "5" && t.app.state.error == "No connection. Your set was not saved. Try again."
+}
+test "session recovery after a capped day preserves completed status and keeps History reloadable" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "expired", refresh: "r1", today: 2, done: [1, 2] }, draw, on)
+    t.type_text("root/tabs/today/page/reps", "5")
+    t.tap("root/tabs/today/page/log")
+    t.reply("http", 401, "{}")
+    t.reply("http", 200, "{\"access_token\":\"fresh\",\"refresh_token\":\"r2\"}")
+    t.reply("http", 200, "{\"completed_count\":2,\"target_count\":2,\"status\":\"COMPLETED\"}")
+    assert t.app.state.loaded == -1 && t.app.state.req == .Dash
+    t.reply("http", 200, "{\"username\":\"jak\",\"today\":2,\"joined\":1,\"done\":[1,2]}")
+    assert t.text("root/tabs/today/page/card/progress") == "2 done, 0 to go (100%)"
+    assert t.text("root/tabs/today/page/card/mission") == "COMPLETED. Extra sets are saved in History."
+}
+test "account switching after expiry clears User A draft for User B and missing user id" {
+    // User B signing in clears User A's preserved draft.
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "expired", refresh: "revoked", user_id: "uid-a", today: 5, done: [1, 2, 3, 4, 0] }, draw, on)
+    t.type_text("root/tabs/today/page/reps", "5")
+    t.tap("root/tabs/today/page/log")
+    t.reply("http", 401, "{}")
+    t.reply("http", 400, "{}")
+    assert t.app.state.reps == "5" && t.app.state.reps_owner == "uid-a"
+    t.type_text("root/auth/email", "b@b.co")
+    t.type_text("root/auth/password", "12345678")
+    t.tap("root/auth/signin")
+    t.reply("http", 200, "{\"access_token\":\"tok-b\",\"refresh_token\":\"ref-b\",\"user\":{\"id\":\"uid-b\"}}")
+    t.reply("http", 200, "{\"username\":\"bob\",\"today\":5,\"joined\":1,\"done\":[0,0,0,0,0]}")
+    assert t.app.state.req == .Idle && t.app.state.reps == "" && t.app.state.reps_owner == "" && t.app.state.user_id == "uid-b"
+
+    // Missing user.id on sign-in conservatively clears the draft.
+    let t2 = native.Test.open<State, Msg>(State { boot: false, user_id: "", reps_owner: "uid-a", reps: "7", email: "a@b.co", password: "12345678" }, draw, on)
+    t2.tap("root/auth/signin")
+    t2.reply("http", 200, "{\"access_token\":\"tok-x\",\"refresh_token\":\"ref-x\"}")
+    t2.reply("http", 200, "{\"username\":\"jak\",\"today\":5,\"joined\":1,\"done\":[0,0,0,0,0]}")
+    assert t2.app.state.reps == "" && t2.app.state.reps_owner == ""
+}
+test "new account signup clears preserved draft even if user id matches" {
+    let t = native.Test.open<State, Msg>(State { boot: false, reps_owner: "uid-a", reps: "6", email: "new@b.co", password: "12345678" }, draw, on)
+    t.tap("root/auth/signup")
+    t.reply("http", 200, "{\"access_token\":\"tok-new\",\"refresh_token\":\"ref-new\",\"user\":{\"id\":\"uid-a\"}}")
+    assert t.app.state.reps == "" && t.app.state.reps_owner == "" && t.app.state.req == .Dash
+}
+test "manual logout from tabs does not crash and clears draft and ownership" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "a", refresh: "r", user_id: "uid-a", reps_owner: "uid-a", reps: "8", tab: 1, today: 5, done: [1, 2, 3, 4, 0], username: "jak" }, draw, on)
+    t.tap("root/tabs/me/page/out")
+    assert t.app.state.token == "" && t.app.state.refresh == "" && t.app.state.reps == ""
+    assert t.app.state.user_id == "" && t.app.state.reps_owner == "" && t.app.state.error == ""
+    assert t.has("root/auth/signin")
+}
+test "invalid auth state suppresses spinner and allows sign in" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "", req: .Record, reps: "4", email: "a@b.co", password: "12345678" }, draw, on)
+    assert t.called("http", "fetch") == ""
+    assert !t.has("root/auth/wait")
+    t.tap("root/auth/signin")
+    assert t.app.state.req == .SignIn && t.called("http", "fetch").contains("grant_type=password")
+}
+test "stale or duplicate replies during recovery are ignored" {
+    // 1. Stale reply for an earlier Record while Refresh is active changes nothing.
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "r1", user_id: "uid-a", today: 5, done: [1, 2, 3, 4, 0], req: .Record, pending_reps: 4, reps: "4", n: 1 }, draw, on)
+    t.reply("http", 401, "{}")
+    assert t.app.state.req == .Refresh && t.app.state.n == 2 && t.app.state.pending_req == .Record
+    // Simulate a newer active request so the reply below carries a stale `n`.
+    t.app.state.n += 1
+    t.reply("http", 200, "{\"access_token\":\"stale\",\"refresh_token\":\"stale-r\",\"user\":{\"id\":\"uid-a\"}}")
+    assert t.app.state.req == .Refresh && t.app.state.token == "exp" && t.app.state.refresh == "r1"
+    assert t.app.state.pending_req == .Record && t.app.state.pending_reps == 4
+
+    // 2. Duplicate reply after Refresh has already transitioned to retried Record is ignored.
+    let t2 = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "r1", user_id: "uid-a", today: 5, done: [1, 2, 3, 4, 0], req: .Record, pending_reps: 4, reps: "4", n: 10 }, draw, on)
+    t2.reply("http", 401, "{}")
+    assert t2.app.state.req == .Refresh && t2.app.state.n == 11
+    t2.reply("http", 200, "{\"access_token\":\"fresh\",\"refresh_token\":\"r2\",\"user\":{\"id\":\"uid-a\"}}")
+    assert t2.app.state.req == .Record && t2.app.state.pending_req == .Idle && t2.app.state.retried && t2.app.state.n == 12
+    assert t2.called("http", "fetch").contains("record_pushups")
+    // A late/stale reply with a mismatched `n` cannot trigger another retry or overwrite the new token.
+    t2.app.state.n += 1
+    t2.reply("http", 200, "{\"access_token\":\"dup\",\"refresh_token\":\"dup-r\",\"user\":{\"id\":\"uid-a\"}}")
+    assert t2.app.state.req == .Record && t2.app.state.token == "fresh" && t2.app.state.refresh == "r2"
+    assert t2.app.state.pending_req == .Idle && t2.app.state.retried
+}
+test "refresh HTTP 500 preserves session and draft and subsequent retry succeeds" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "r1", user_id: "uid-a", today: 5, done: [1, 2, 3, 4, 0], tab: 3, hmonth: 0, loaded: -1, req: .Record, pending_reps: 5, reps: "5" }, draw, on)
+    t.reply("http", 401, "{}")
+    assert t.app.state.req == .Refresh && t.app.state.pending_req == .Record
+    t.reply("http", 500, "{\"message\":\"server error\"}")
+    assert t.app.state.token == "exp" && t.app.state.refresh == "r1" && t.app.state.req == .Idle
+    assert t.app.state.pending_req == .Idle && t.app.state.pending_reps == 0 && !t.app.state.retried
+    assert t.app.state.reps == "5"
+    assert t.app.state.error == "Could not refresh session (500). Your set was not saved. Try again."
+
+    // After the outage passes, submitting again on Today succeeds via refresh -> retry -> dashboard.
+    t.open_tab("root/tabs/today")
+    t.tap("root/tabs/today/page/log")
+    assert t.app.state.req == .Record && t.app.state.pending_reps == 5
+    t.reply("http", 401, "{}")
+    t.reply("http", 200, "{\"access_token\":\"fresh\",\"refresh_token\":\"r2\",\"user\":{\"id\":\"uid-a\"}}")
+    assert t.app.state.req == .Record && t.called("http", "fetch").contains("Bearer fresh")
+    t.reply("http", 200, "{\"completed_count\":5,\"target_count\":5,\"status\":\"COMPLETED\"}")
+    assert t.app.state.req == .Dash && t.app.state.reps == "" && t.app.state.pending_reps == 0
+}
+test "refresh response omitting refresh_token preserves existing refresh token" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "keep-me", user_id: "uid-a", today: 5, done: [1, 2, 3, 4, 0], req: .Record, pending_reps: 3, reps: "3" }, draw, on)
+    t.reply("http", 401, "{}")
+    t.reply("http", 200, "{\"access_token\":\"fresh-only\",\"user\":{\"id\":\"uid-a\"}}")
+    assert t.app.state.token == "fresh-only" && t.app.state.refresh == "keep-me"
+    assert t.app.state.req == .Record && t.called("http", "fetch").contains("Bearer fresh-only")
+}
+test "non-Record authenticated requests recover after refresh" {
+    // History 401 while user switches month during refresh: replays for the new month.
+    let th = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "r1", user_id: "uid-a", today: 33, tab: 3, hmonth: 1, asked: 1, req: .History }, draw, on)
+    th.reply("http", 401, "{}")
+    assert th.app.state.req == .Refresh && th.app.state.pending_req == .History
+    th.tap("root/tabs/log/page/body/nav/prev")
+    assert th.app.state.hmonth == 0 && th.app.state.req == .Refresh
+    th.reply("http", 200, "{\"access_token\":\"fresh\",\"refresh_token\":\"r2\"}")
+    assert th.app.state.req == .History && th.app.state.asked == 0 && th.called("http", "fetch").contains("get_history")
+    th.reply("http", 200, "[]")
+    assert th.app.state.req == .Idle && th.app.state.loaded == 0 && !th.app.state.retried
+
+    // Profile 401 recovers and replays create_profile.
+    let tp = native.Test.open<State, Msg>(State { boot: false, token: "exp", refresh: "r1", user_id: "uid-a", needs_profile: true, username: "jak", zone: "UTC", req: .Profile }, draw, on)
+    tp.reply("http", 401, "{}")
+    assert tp.app.state.req == .Refresh && tp.app.state.pending_req == .Profile
+    tp.reply("http", 200, "{\"access_token\":\"fresh\",\"refresh_token\":\"r2\"}")
+    assert tp.app.state.req == .Profile && tp.called("http", "fetch").contains("create_profile")
+    tp.reply("http", 200, "{}")
+    assert tp.app.state.req == .Dash && !tp.app.state.retried
+}
+test "input changed while refresh is pending followed by refresh rejection preserves both separately" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "expired", refresh: "revoked", user_id: "uid-a", today: 5, done: [1, 2, 3, 4, 0] }, draw, on)
+    t.type_text("root/tabs/today/page/reps", "4")
+    t.tap("root/tabs/today/page/log")
+    assert t.app.state.req == .Record && t.app.state.pending_reps == 4
+    t.reply("http", 401, "{\"message\":\"JWT expired\"}")
+    assert t.app.state.req == .Refresh && t.app.state.pending_req == .Record && t.app.state.pending_reps == 4
+    // User edits the input to 9 while refresh is in flight.
+    t.type_text("root/tabs/today/page/reps", "9")
+    assert t.app.state.reps == "9" && t.app.state.pending_reps == 4
+    // Refresh is rejected permanently: both 4 and 9 must be preserved separately.
+    t.reply("http", 400, "{\"error\":\"invalid_grant\"}")
+    assert t.app.state.token == "" && t.app.state.refresh == "" && t.app.state.req == .Idle
+    assert t.app.state.pending_req == .Idle && t.app.state.pending_reps == 0 && !t.app.state.retried
+    assert t.app.state.saved_pending_reps == 4 && t.app.state.reps == "9" && t.app.state.reps_owner == "uid-a"
+    assert t.has("root/auth/signin")
+    let msg = t.text("root/auth/error")
+    assert msg.contains("4 push-ups") && msg.contains("newer draft (9)") && msg.contains("not saved")
+
+    // User A signing back in recovers both without auto-submitting or combining them.
+    t.type_text("root/auth/email", "a@b.co")
+    t.type_text("root/auth/password", "12345678")
+    t.tap("root/auth/signin")
+    t.reply("http", 200, "{\"access_token\":\"new-a\",\"refresh_token\":\"new-r\",\"user\":{\"id\":\"uid-a\"}}")
+    t.reply("http", 200, "{\"username\":\"jak\",\"today\":5,\"joined\":1,\"done\":[1,2,3,4,0]}")
+    assert t.app.state.req == .Idle && t.app.state.reps == "9" && t.app.state.saved_pending_reps == 4 && t.app.state.reps_owner == ""
+    assert t.text("root/tabs/today/page/saved_pending") == "Unsent set kept: 4 push-ups (not saved)."
+    // Tapping LOG submits only the current input (9), never combining 4 + 9.
+    t.tap("root/tabs/today/page/log")
+    assert t.app.state.req == .Record && t.app.state.pending_reps == 9
+    assert t.called("http", "fetch").contains(":9") && !t.called("http", "fetch").contains(":13")
+}
+test "input changed while refresh is pending followed by retry rejection preserves both separately" {
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "expired", refresh: "r1", user_id: "uid-a", today: 5, done: [1, 2, 3, 4, 0] }, draw, on)
+    t.type_text("root/tabs/today/page/reps", "4")
+    t.tap("root/tabs/today/page/log")
+    t.reply("http", 401, "{}")
+    t.type_text("root/tabs/today/page/reps", "9")
+    t.reply("http", 200, "{\"access_token\":\"still-bad\",\"refresh_token\":\"r2\",\"user\":{\"id\":\"uid-a\"}}")
+    assert t.app.state.req == .Record && t.app.state.pending_reps == 4 && t.app.state.reps == "9" && t.app.state.retried
+    assert t.called("http", "fetch").contains(":4")
+    // Retried Record returns 401 again: stop after 1 retry and preserve both 4 and 9.
+    t.reply("http", 401, "{}")
+    assert t.app.state.token == "" && t.app.state.req == .Idle && !t.app.state.retried
+    assert t.app.state.saved_pending_reps == 4 && t.app.state.reps == "9" && t.app.state.reps_owner == "uid-a"
+}
+test "saved pending submission and newer draft never leak across accounts or signup" {
+    // User B signing in clears both saved_pending_reps and reps.
+    let t = native.Test.open<State, Msg>(State { boot: false, token: "expired", refresh: "revoked", user_id: "uid-a", today: 5, done: [1, 2, 3, 4, 0] }, draw, on)
+    t.type_text("root/tabs/today/page/reps", "4")
+    t.tap("root/tabs/today/page/log")
+    t.reply("http", 401, "{}")
+    t.type_text("root/tabs/today/page/reps", "9")
+    t.reply("http", 400, "{}")
+    assert t.app.state.saved_pending_reps == 4 && t.app.state.reps == "9" && t.app.state.reps_owner == "uid-a"
+    t.type_text("root/auth/email", "b@b.co")
+    t.type_text("root/auth/password", "12345678")
+    t.tap("root/auth/signin")
+    t.reply("http", 200, "{\"access_token\":\"tok-b\",\"refresh_token\":\"ref-b\",\"user\":{\"id\":\"uid-b\"}}")
+    t.reply("http", 200, "{\"username\":\"bob\",\"today\":5,\"joined\":1,\"done\":[0,0,0,0,0]}")
+    assert t.app.state.reps == "" && t.app.state.saved_pending_reps == 0 && t.app.state.reps_owner == ""
+    assert !t.has("root/tabs/today/page/saved_pending")
+
+    // New account signup also clears both saved_pending_reps and reps.
+    let t2 = native.Test.open<State, Msg>(State { boot: false, reps_owner: "uid-a", saved_pending_reps: 4, reps: "9", email: "new@b.co", password: "12345678" }, draw, on)
+    t2.tap("root/auth/signup")
+    t2.reply("http", 200, "{\"access_token\":\"tok-new\",\"refresh_token\":\"ref-new\",\"user\":{\"id\":\"uid-a\"}}")
+    assert t2.app.state.reps == "" && t2.app.state.saved_pending_reps == 0 && t2.app.state.reps_owner == ""
+
+    // Manual logout clears saved_pending_reps, reps, and ownership.
+    let t3 = native.Test.open<State, Msg>(State { boot: false, token: "a", refresh: "r", user_id: "uid-a", saved_pending_reps: 4, reps: "9", tab: 1, today: 5, done: [1, 2, 3, 4, 0], username: "jak" }, draw, on)
+    t3.tap("root/tabs/me/page/out")
+    assert t3.app.state.reps == "" && t3.app.state.saved_pending_reps == 0 && t3.app.state.reps_owner == "" && t3.app.state.user_id == ""
+}
